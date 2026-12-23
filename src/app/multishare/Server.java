@@ -27,6 +27,8 @@ public class Server {
 
     public int start(int port) throws IOException {
         try { ss = new ServerSocket(port); } catch (IOException e) { ss = new ServerSocket(0); }
+        File[] old = host.tempDir().listFiles((d, n) -> n.startsWith("part") && n.endsWith(".tmp"));
+        if (old != null) for (File f : old) f.delete(); // 前回中断した受信の残り
         new Thread(() -> {
             while (!ss.isClosed()) {
                 try {
@@ -57,13 +59,21 @@ public class Server {
             OutputStream out = new BufferedOutputStream(sock.getOutputStream(), 65536);
             String[] req = line(in).split(" ");
             long len = -1;
-            String token = "", agent = "";
+            String token = "", agent = "", hostName = "";
+            int headers = 0;
             for (String h; !(h = line(in)).isEmpty(); ) {
-                if (h.startsWith("X-Token:")) token = h.substring(8).trim();
-                if (h.startsWith("User-Agent:")) agent = h.substring(11).trim();
+                if (++headers > 100) throw new IOException("too many headers");
+                if (h.regionMatches(true, 0, "Host:", 0, 5)) hostName = h.substring(5).trim();
+                if (h.regionMatches(true, 0, "X-Token:", 0, 8)) token = h.substring(8).trim();
+                if (h.regionMatches(true, 0, "User-Agent:", 0, 11)) agent = h.substring(11).trim();
                 if (h.toLowerCase(Locale.ROOT).startsWith("content-length:")) len = Long.parseLong(h.substring(15).trim());
             }
             if (req.length < 2) return;
+            // 正しい利用者はIPで開く。別のドメイン名で届くのはDNSリバインディング
+            if (!hostName.isEmpty() && !hostName.matches("(\\d{1,3}(\\.\\d{1,3}){3}|localhost|\\[[0-9a-fA-F:.]+\\])(:\\d+)?")) {
+                text(out, "403 Forbidden", "403");
+                return;
+            }
             String method = req[0], path = req[1];
             if (path.equals("/favicon.ico")) { text(out, "404 Not Found", ""); return; }
             if (!host.allow(sock.getInetAddress().getHostAddress(), token, agent)) { text(out, "403 Forbidden", "403"); return; }
@@ -146,7 +156,13 @@ public class Server {
 
     static String clean(String n) {
         n = n.replaceAll("[\\\\/:*?\"<>|\\x00-\\x1f]", "_");
-        return n.isEmpty() || n.startsWith(".") ? "file" + n : n;
+        if (n.isEmpty() || n.startsWith(".")) n = "file" + n;
+        int dot = n.lastIndexOf('.');
+        String ext = dot > 0 && n.length() - dot <= 16 ? n.substring(dot) : "";
+        String base = n.substring(0, n.length() - ext.length());
+        while ((base + ext).getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 200)
+            base = base.substring(0, base.offsetByCodePoints(base.length(), -1));
+        return base + ext;
     }
 
     public static String enc(String s) throws UnsupportedEncodingException {
@@ -202,10 +218,10 @@ public class Server {
                 + "body.set(new Uint8Array(await x.slice(L[k]*B,L[k]*B+B).arrayBuffer()),o+4);v.setUint32(o+B+4,crc(body.subarray(o),B+4))}"
                 + "const r=await fetch(path,{method:'PUT',body});if(!r.ok)throw 0;return r.text()};"
                 + "let err=0;for(let i=0;i<N;i+=500){try{await put([...Array(Math.min(500,N-i)).keys()].map(k=>i+k))}catch(_){}}"
-                + "let todo=[];for(let n=0;n<2000;n++){try{const r=await put(todo);if(r=='OK')return;const p=r.split(' ');"
+                + "let todo=[];for(let n=0;n<2000+N/250;n++){try{const r=await put(todo);if(r=='OK')return;const p=r.split(' ');"
                 + "if(p[0]!='R'||+p[1]!=str(p[2]||''))throw 0;todo=p[2]?p[2].split(',').map(Number):[];err=0}"
                 + "catch(_){if(++err>8)throw 0;todo=[]}}throw 0}"
-                + "f.onchange=async()=>{let n=0;for(const x of f.files){s.textContent=t[4]+' '+x.name;"
+                + "f.onchange=async()=>{let n=0;const L=[...f.files];f.value='';for(const x of L){s.textContent=t[4]+' '+x.name;"
                 + "try{await up(x);n++}catch(_){s.textContent=t[5]+': '+x.name;return}}s.textContent=n+' '+t[6]}</script>");
         return h.toString();
     }

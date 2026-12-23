@@ -35,7 +35,8 @@ public class Upload {
         List<Integer> todo = new ArrayList<>(blocks);
         for (int i = 0; i < blocks; i++) todo.add(i);
         int errors = 0;
-        for (int round = 0; round < 2000; round++) {
+        int rounds = 2000 + blocks / 250; // 1回の再送は最大500ブロックなので大きさに合わせる
+        for (int round = 0; round < rounds; round++) {
             try {
                 String res = put(link, path, src, size, todo);
                 if (res.equals("OK")) return;

@@ -66,6 +66,9 @@ public class MainActivity extends Activity implements Server.Host {
     private String lastStatus = "";
     private int myBrand;
     private LinearLayout codes;
+    private boolean codesShown; // 画面を作り直したらQRも出し直す
+    private String[] shownHot;
+    private Locale uiLocale;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -73,6 +76,7 @@ public class MainActivity extends Activity implements Server.Host {
         if (dn != null && !dn.isEmpty()) myName = dn;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         myBrand = Brand.detect(myName);
+        uiLocale = getResources().getConfiguration().getLocales().get(0);
         buildUi();
 
         server = new Server(this);
@@ -125,7 +129,15 @@ public class MainActivity extends Activity implements Server.Host {
         getWindow().setNavigationBarColor(getColor(R.color.bg));
         getWindow().getDecorView().setSystemUiVisibility((c.uiMode & 0x30) == 0x20 ? 0
                 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        // 言語が変わったら、古い言語で覚えている文言も差し替える
+        Locale now = c.getLocales().get(0);
+        if (!now.equals(uiLocale)) {
+            uiLocale = now;
+            if (busy.get() == 0) lastStatus = said = getString(R.string.ready);
+            if (KeepService.running) Notices.keep(this);
+        }
         buildUi();
+        if (codesShown && (shownHot == null || hotspot != null)) showCodes(shownHot);
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) { startBle(); }
@@ -140,6 +152,7 @@ public class MainActivity extends Activity implements Server.Host {
         stopService(new Intent(this, KeepService.class));
         instance = null;
         unregisterReceiver(btState);
+        loadId++; // 読み込み中の結果は捨てる
         loader.shutdownNow();
         server.stop();
         stopBle();
@@ -870,6 +883,8 @@ public class MainActivity extends Activity implements Server.Host {
 
     /** hot = {Wi-Fi用QR文字列, 起動前のIP一覧} または null */
     private void showCodes(String[] hot) {
+        codesShown = true;
+        shownHot = hot;
         codes.removeAllViews();
         Map<String, String> all = addresses();
         List<String> ips = new ArrayList<>();

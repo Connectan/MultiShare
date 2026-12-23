@@ -41,7 +41,8 @@ public class MainActivity extends Activity implements Server.Host {
 
     private final List<Item> items = new CopyOnWriteArrayList<>();
     private final Map<Integer, Peer> peers = new HashMap<>(); // UIスレッド専用
-    private final Set<String> allowed = ConcurrentHashMap.newKeySet();
+    private final Set<String> allowed = ConcurrentHashMap.newKeySet(); // 利用者が許可したIP
+    private final Set<String> tokens = ConcurrentHashMap.newKeySet(); // Bluetoothで渡した合言葉(IPと混ぜない)
     private final Handler ui = new Handler(Looper.getMainLooper());
     private Server server;
     private int port;
@@ -52,8 +53,12 @@ public class MainActivity extends Activity implements Server.Host {
     private BluetoothServerSocket btServer;
     private BluetoothLeScanner scanner;
     private BluetoothLeAdvertiser advertiser;
-    private volatile boolean busy;
+    private final java.util.concurrent.atomic.AtomicInteger busy = new java.util.concurrent.atomic.AtomicInteger(); // 実行中の送受信の数
     private Peer pending;
+    private final ExecutorService loader = Executors.newSingleThreadExecutor();
+    private int loadId; // UIスレッド専用
+    private boolean loading;
+    private Peer queued; // 読み込みが終わったら送る相手
     private boolean askedBt, visible;
     private LinearLayout nearby;
     private String myName = Build.MODEL;
@@ -61,6 +66,9 @@ public class MainActivity extends Activity implements Server.Host {
     private String lastStatus = "";
     private int myBrand;
     private LinearLayout codes;
+    private boolean codesShown; // 画面を作り直したらQRも出し直す
+    private String[] shownHot;
+    private Locale uiLocale;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -68,6 +76,7 @@ public class MainActivity extends Activity implements Server.Host {
         if (dn != null && !dn.isEmpty()) myName = dn;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         myBrand = Brand.detect(myName);
+        uiLocale = getResources().getConfiguration().getLocales().get(0);
         buildUi();
 
         server = new Server(this);
@@ -86,8 +95,30 @@ public class MainActivity extends Activity implements Server.Host {
         if (Build.VERSION.SDK_INT >= 33) need.add("android.permission.POST_NOTIFICATIONS");
         requestPermissions(need.toArray(new String[0]), 2);
         instance = this;
+        registerReceiver(btState, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
         takeShared(getIntent());
         startBackground(getIntent());
+    }
+
+    private final BroadcastReceiver btState = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            int s = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
+            if (s == BluetoothAdapter.STATE_TURNING_OFF || s == BluetoothAdapter.STATE_OFF) {
+                stopBle();
+                try { if (btServer != null) btServer.close(); } catch (IOException ignored) { } // busy中でも作り直す
+                btServer = null;
+                for (Peer p : peers.values()) nearby.removeView(p.view);
+                peers.clear();
+                searching.setVisibility(View.VISIBLE);
+                say(getString(R.string.bt_on));
+            } else if (s == BluetoothAdapter.STATE_ON) startBle();
+        }
+    };
+
+    @Override public void onBackPressed() {
+        // Android 11以前は「戻る」で終了してしまうので、待機中は裏に回すだけにする
+        if (KeepService.running) moveTaskToBack(true);
+        else super.onBackPressed();
     }
 
     @Override public void onConfigurationChanged(android.content.res.Configuration c) {
@@ -96,8 +127,17 @@ public class MainActivity extends Activity implements Server.Host {
         getWindow().setBackgroundDrawableResource(R.color.bg);
         getWindow().setStatusBarColor(getColor(R.color.bg));
         getWindow().setNavigationBarColor(getColor(R.color.bg));
-        getWindow().getDecorView().setSystemUiVisibility((c.uiMode & 0x30) == 0x20 ? 0 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        getWindow().getDecorView().setSystemUiVisibility((c.uiMode & 0x30) == 0x20 ? 0
+                : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        // 言語が変わったら、古い言語で覚えている文言も差し替える
+        Locale now = c.getLocales().get(0);
+        if (!now.equals(uiLocale)) {
+            uiLocale = now;
+            if (busy.get() == 0) lastStatus = said = getString(R.string.ready);
+            if (KeepService.running) Notices.keep(this);
+        }
         buildUi();
+        if (codesShown && (shownHot == null || hotspot != null)) showCodes(shownHot);
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) { startBle(); }
@@ -111,6 +151,9 @@ public class MainActivity extends Activity implements Server.Host {
     @Override protected void onDestroy() {
         stopService(new Intent(this, KeepService.class));
         instance = null;
+        unregisterReceiver(btState);
+        loadId++; // 読み込み中の結果は捨てる
+        loader.shutdownNow();
         server.stop();
         stopBle();
         if (hotspot != null) hotspot.close();
@@ -124,26 +167,47 @@ public class MainActivity extends Activity implements Server.Host {
         Peer target = pending;
         pending = null;
         if (code != 1 || result != RESULT_OK || d == null) return;
-        items.clear();
+        List<Uri> uris = new ArrayList<>();
         ClipData c = d.getClipData();
-        if (c != null) for (int i = 0; i < c.getItemCount(); i++) add(c.getItemAt(i).getUri());
-        else add(d.getData());
-        if (target != null && !items.isEmpty()) send(target);
+        if (c != null) for (int i = 0; i < c.getItemCount(); i++) uris.add(c.getItemAt(i).getUri());
+        else uris.add(d.getData());
+        load(uris, target);
     }
 
     private void takeShared(Intent i) {
+        if ((i.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         String a = i.getAction();
         if (Intent.ACTION_SEND.equals(a)) {
-            items.clear();
-            add(i.getParcelableExtra(Intent.EXTRA_STREAM));
+            load(Collections.singletonList(i.getParcelableExtra(Intent.EXTRA_STREAM)), null);
         } else if (Intent.ACTION_SEND_MULTIPLE.equals(a)) {
-            items.clear();
             ArrayList<Uri> l = i.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-            if (l != null) for (Uri u : l) add(u);
+            if (l != null) load(l, null);
         }
     }
 
-    private void add(Uri u) {
+    /** サイズ不明のファイルは全部読んで数えるので、UIスレッドではやらない。揃ってから差し替える。 */
+    private void load(List<Uri> uris, Peer target) {
+        items.clear(); // 読み込み中に前の選択を送らないように
+        showSelected();
+        int my = ++loadId;
+        loading = true;
+        queued = target;
+        loader.execute(() -> {
+            List<Item> l = new ArrayList<>();
+            for (Uri u : uris) add(u, l);
+            ui.post(() -> {
+                if (my != loadId) return; // 後から選び直された
+                items.addAll(l);
+                showSelected();
+                loading = false;
+                Peer to = queued;
+                queued = null;
+                if (to != null && !items.isEmpty()) send(to);
+            });
+        });
+    }
+
+    private void add(Uri u, List<Item> to) {
         // file:// は自アプリ内部のファイルを盗まれる恐れがあるので受け付けない
         if (u == null || !"content".equals(u.getScheme())) return;
         try {
@@ -163,8 +227,7 @@ public class MainActivity extends Activity implements Server.Host {
                     for (int n; (n = in.read(b)) > 0; ) it.size += n;
                 }
             }
-            items.add(it);
-            showSelected();
+            to.add(it);
         } catch (Exception e) {
             say(getString(R.string.read_fail, e.getMessage()));
         }
@@ -203,11 +266,16 @@ public class MainActivity extends Activity implements Server.Host {
     public boolean allow(String ip, String token, String agent) {
         String kind = agent.contains("iPhone") ? "iPhone" : agent.contains("iPad") ? "iPad" : agent.contains("Mac OS") ? "Mac"
                 : agent.contains("Windows") ? "Windows" : agent.contains("Android") ? "Android" : "Browser";
-        return allowed.contains(token) || ask(ip, getString(R.string.allow_ip, kind + " (" + ip + ")"));
+        return tokens.contains(token) || ask(ip, ip, getString(R.string.allow_ip, kind + " (" + ip + ")"));
     }
 
-    private synchronized boolean ask(String who, String message) {
+    private final Map<String, Long> refused = new HashMap<>(); // ask()の中だけで使う
+
+    /** who=許可を覚える相手(覚えないならnull)、key=拒否を覚える相手 */
+    private synchronized boolean ask(String who, String key, String message) {
         if (who != null && allowed.contains(who)) return true;
+        Long at = refused.get(key);
+        if (at != null && SystemClock.elapsedRealtime() - at < 30_000) return false;
         CountDownLatch latch = new CountDownLatch(1);
         boolean[] ok = {false};
         AlertDialog[] dlg = {null};
@@ -224,6 +292,7 @@ public class MainActivity extends Activity implements Server.Host {
         Notices.askClosed(this);
         ui.post(() -> { if (dlg[0] != null && !isFinishing()) dlg[0].dismiss(); });
         if (ok[0] && who != null) allowed.add(who);
+        if (!ok[0]) refused.put(key, SystemClock.elapsedRealtime());
         return ok[0];
     }
 
@@ -259,7 +328,7 @@ public class MainActivity extends Activity implements Server.Host {
             }
         }
         say(getString(R.string.received, name));
-        if (!busy) Notices.done(this, getString(R.string.received, name)); // ブラウザからの受信
+        if (busy.get() == 0) Notices.done(this, getString(R.string.received, name)); // ブラウザからの受信
     }
 
     // ---- 近くの端末の発見 (BLE・ペアリング不要) ----
@@ -318,7 +387,7 @@ public class MainActivity extends Activity implements Server.Host {
         try { if (advertiser != null) advertiser.stopAdvertising(adv); } catch (Exception ignored) { }
         scanner = null;
         advertiser = null;
-        if (!busy) {
+        if (busy.get() == 0) {
             try { if (btServer != null) btServer.close(); } catch (IOException ignored) { }
             btServer = null;
         }
@@ -361,7 +430,7 @@ public class MainActivity extends Activity implements Server.Host {
         public void run() {
             for (Iterator<Peer> i = peers.values().iterator(); i.hasNext(); ) {
                 Peer p = i.next();
-                if (!busy && SystemClock.elapsedRealtime() - p.seen > 15000) { nearby.removeView(p.view); i.remove(); }
+                if (busy.get() == 0 && SystemClock.elapsedRealtime() - p.seen > 15000) { nearby.removeView(p.view); i.remove(); }
             }
             searching.setVisibility(peers.isEmpty() ? View.VISIBLE : View.GONE);
             ui.postDelayed(this, 3000);
@@ -371,19 +440,20 @@ public class MainActivity extends Activity implements Server.Host {
     // ---- 送信: Bluetoothで話し合い → 同じWi-Fi → 相手のホットスポット → Bluetooth ----
 
     private void send(Peer p) {
+        if (loading) { queued = p; return; }
         if (items.isEmpty()) {
             pending = p;
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                     .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), 1);
             return;
         }
-        if (busy) return;
-        busy = true;
+        if (busy.get() > 0) return;
+        busy.incrementAndGet();
         List<Item> list = new ArrayList<>(items);
         new Thread(() -> {
             try { transfer(p, list); }
             catch (Exception e) { say(getString(R.string.send_fail, e.getMessage())); }
-            finally { busy = false; Notices.done(this, lastStatusNow()); }
+            finally { busy.decrementAndGet(); Notices.done(this, lastStatusNow()); }
         }).start();
     }
 
@@ -425,8 +495,8 @@ public class MainActivity extends Activity implements Server.Host {
             boolean retried = false;
             long start = SystemClock.elapsedRealtime(), sent = 0;
             byte[] buf = new byte[4096];
-            for (int i = 0; i < list.size(); i++) {
-                Item it = list.get(i);
+            while (!list.isEmpty()) {
+                Item it = list.get(0);
                 out.writeByte(BT);
                 out.writeUTF(it.name);
                 out.writeLong(it.size);
@@ -441,19 +511,18 @@ public class MainActivity extends Activity implements Server.Host {
                         left -= n;
                         sent += n;
                         long ms = SystemClock.elapsedRealtime() - start;
-                        abort = !retried && ms > 8000 && sent * 1000 / ms < 300_000 && total - sent > 1_000_000;
+                        abort = left > 0 && !retried && ms > 8000 && sent * 1000 / ms < 300_000 && total - sent > 1_000_000;
                     }
                 }
                 if (abort) out.writeInt(-1);
                 out.flush();
                 in.readBoolean();
-                if (abort) {
+                if (!abort) list.remove(0);
+                else {
                     retried = true;
                     Log.i(TAG, "bluetooth slow, retry hotspot");
-                    List<Item> rest = new ArrayList<>(list.subList(i, list.size()));
-                    if (hotspotSend(out, in, peerPort, token, rest)) return;
+                    if (hotspotSend(out, in, peerPort, token, list)) return;
                     say(getString(R.string.slow_bt));
-                    i--;
                 }
             }
             finish(out, in);
@@ -578,12 +647,15 @@ public class MainActivity extends Activity implements Server.Host {
     }
 
     private void sendHttp(Network n, String url, String token, List<Item> list) throws IOException {
-        for (Item it : list)
+        while (!list.isEmpty()) {
+            Item it = list.get(0);
             Upload.send(it.name, it.size, () -> progress(it, getString(R.string.via_wifi)), path -> {
                 HttpURLConnection c = connect(n, url + path);
                 c.setRequestProperty("X-Token", token);
                 return c;
             });
+            list.remove(0); // 届いた分は、別の経路でやり直すときに送らない
+        }
     }
 
     private boolean joinAndSend(String ssid, String pass, String ips, int peerPort, String token, List<Item> list)
@@ -634,10 +706,10 @@ public class MainActivity extends Activity implements Server.Host {
             while (true) {
                 BluetoothSocket s;
                 try { s = server.accept(); } catch (IOException e) { return; }
-                busy = true;
+                busy.incrementAndGet();
                 try (BluetoothSocket sock = s) { receive(sock); }
                 catch (Exception e) { say(getString(R.string.recv_fail, e.getMessage())); }
-                finally { busy = false; Notices.done(this, lastStatusNow()); }
+                finally { busy.decrementAndGet(); Notices.done(this, lastStatusNow()); }
             }
         }).start();
     }
@@ -649,11 +721,11 @@ public class MainActivity extends Activity implements Server.Host {
         String from = in.readUTF();
         int count = in.readInt();
         long total = in.readLong();
-        boolean ok = ask(null, getString(R.string.allow_recv, from, count, android.text.format.Formatter.formatFileSize(this, total)));
+        boolean ok = ask(null, sock.getRemoteDevice().getAddress(), getString(R.string.allow_recv, from, count, android.text.format.Formatter.formatFileSize(this, total)));
         out.writeBoolean(ok);
         if (!ok) { out.flush(); in.read(); return; }
         String token = UUID.randomUUID().toString();
-        allowed.add(token);
+        tokens.add(token);
         out.writeUTF(token);
         out.writeUTF(String.join(",", addresses().keySet()));
         out.writeInt(port);
@@ -706,7 +778,7 @@ public class MainActivity extends Activity implements Server.Host {
             out.flush();
             try { in.read(); } catch (IOException ignored) { } // 相手が閉じるまで待つ
         } finally {
-            allowed.remove(token);
+            tokens.remove(token);
             if (mine[0]) closeHotspot();
         }
     }
@@ -715,11 +787,22 @@ public class MainActivity extends Activity implements Server.Host {
     private String[] hotspotBlocking() throws InterruptedException {
         String[] res = {"", "", ""};
         CountDownLatch latch = new CountDownLatch(1);
+        boolean[] gaveUp = {false}; // UIスレッド専用
         ui.post(() -> startHotspot(h -> {
+            if (gaveUp[0]) { // 待つのをやめた後に起動した
+                if (h != null && hotspot != null) { hotspot.close(); hotspot = null; }
+                return;
+            }
             if (h != null) { res[0] = h[0]; res[1] = h[1]; res[2] = h[2]; }
             latch.countDown();
         }));
-        latch.await(20, TimeUnit.SECONDS);
+        if (!latch.await(20, TimeUnit.SECONDS)) {
+            ui.post(() -> {
+                if (latch.getCount() > 0) gaveUp[0] = true;
+                else if (hotspot != null) { hotspot.close(); hotspot = null; } // 時間切れと同時に起動した
+            });
+            return new String[]{"", "", ""};
+        }
         return res;
     }
 
@@ -756,8 +839,8 @@ public class MainActivity extends Activity implements Server.Host {
         try {
             wm.startLocalOnlyHotspot(new WifiManager.LocalOnlyHotspotCallback() {
                 @Override public void onStarted(WifiManager.LocalOnlyHotspotReservation r) {
+                    if (isDestroyed()) { r.close(); return; }
                     hotspot = r;
-                    hotspotStarting = false;
                     String ssid, pass;
                     if (Build.VERSION.SDK_INT >= 30) {
                         ssid = r.getSoftApConfiguration().getSsid();
@@ -772,11 +855,12 @@ public class MainActivity extends Activity implements Server.Host {
                     String key = pass == null ? "" : pass;
                     say(getString(R.string.hs_started, ssid));
                     ui.postDelayed(() -> {
+                        hotspotStarting = false; // IP一覧が揃うまでは「起動中」
                         Set<String> ips = new LinkedHashSet<>(addresses().keySet());
                         ips.removeAll(before);
                         if (ips.isEmpty()) ips = addresses().keySet();
                         hotInfo = new String[]{ssid, key, String.join(",", ips)};
-                        hotCodes = new String[]{wifi, before.toString()};
+                        hotCodes = new String[]{wifi, String.join(",", before)};
                         if (done != null) done.accept(hotInfo);
                         else showCodes(hotCodes);
                     }, 1500);
@@ -799,10 +883,12 @@ public class MainActivity extends Activity implements Server.Host {
 
     /** hot = {Wi-Fi用QR文字列, 起動前のIP一覧} または null */
     private void showCodes(String[] hot) {
+        codesShown = true;
+        shownHot = hot;
         codes.removeAllViews();
         Map<String, String> all = addresses();
         List<String> ips = new ArrayList<>();
-        for (String ip : all.keySet()) if (hot == null || !hot[1].contains(ip)) ips.add(ip);
+        for (String ip : all.keySet()) if (hot == null || !Arrays.asList(hot[1].split(",")).contains(ip)) ips.add(ip);
         if (ips.isEmpty()) ips.addAll(all.keySet());
         if (hot != null) qr(getString(R.string.qr_wifi), hot[0]);
         if (ips.isEmpty()) {

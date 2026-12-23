@@ -22,6 +22,10 @@ class Notices {
         return m;
     }
 
+    static void keep(Context c) {
+        manager(c).notify(KEEP, base(c, "keep", c.getString(R.string.bg_on)).setOngoing(true).build());
+    }
+
     static Notification.Builder base(Context c, String channel, String title) {
         manager(c);
         PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
@@ -34,7 +38,8 @@ class Notices {
         lastPct = pct;
         lastAt = now;
         Notification.Builder b = base(c, "progress", title + " " + pct + "%").setContentText(file)
-                .setProgress(100, pct, false).setOngoing(true).setOnlyAlertOnce(true);
+                .setProgress(100, pct, false).setOngoing(true).setOnlyAlertOnce(true)
+                .setTimeoutAfter(120_000); // 途中で切れても残り続けないように
         Bundle live = new Bundle();
         live.putBoolean("android.requestPromotedOngoing", true);
         live.putCharSequence("android.shortCriticalText", pct + "%");
